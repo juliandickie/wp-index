@@ -7,7 +7,8 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned 2026-12-21 - ubuntu-latest moved to 26.04, which has no Python 3.9, and 3.9 stays supported. Revisit when 3.9 is dropped or 24.04 retires.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python-version: ["3.9", "3.12", "3.14"]

@@ -4,6 +4,20 @@ Dated, additive notes from using wp-index in the field. Newest first. These are 
 
 ---
 
+## 2026-12-21 - page-builder pages come back as raw shortcodes
+
+**Found in** pro-marketing-web-agency, clients/honour-health/research/ingest/wp-2026-12-21/, against honourhealth.com.au (v0.2.3, WordPress 4.9.26, WPBakery js_composer with the Bridge theme).
+
+**Behaviour.** For every page built with WPBakery, the extracted body is the raw `[vc_row]`, `[vc_column]` and `[vc_column_text]` shortcodes with the text inside them, not rendered HTML. Seven of the nine pages carried them (2 to 18 shortcodes each); the eight posts, written in the classic editor, came back clean. Word counts and SEO scores on those pages are therefore inflated or wrong, and the text is not usable as copy without stripping.
+
+**Why.** `content.rendered` in the REST response runs `the_content`, but WPBakery registers its shortcodes only on front-end page loads, so the REST context leaves them unexpanded.
+
+**Worked around by** taking the copy from a wget mirror of the rendered pages and using wp-index only for dates, titles and checking.
+
+**Possible fix.** Detect `[vc_` (and similar builder shortcodes such as `[et_pb_`) in a body, flag the item in the index, and either strip the shortcode tags while keeping their inner text, or fetch the item's public `link` and take the main content from the rendered HTML.
+
+---
+
 ## 2026-10-15 - a blocked users endpoint leaves every author as "Author N"
 
 **Found in** pro-marketing-web-agency, clients/wide-bay-kids/research/ingest/, against widebaykids.com.au (v0.2.2, then v0.2.3).

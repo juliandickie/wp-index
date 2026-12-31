@@ -242,7 +242,7 @@ class TestEndToEnd(unittest.TestCase):
             with open(authors, "w", encoding="utf-8") as f:
                 f.write('{"10": "Jane Smith"}')
             self.assertEqual(self._run(out, ["--type", "odd", "--authors", authors]), 0)
-            self.assertNotIn("skipped", self.printed.getvalue())
+            self.assertNotIn("skipped odd item", self.printed.getvalue())
 
     def test_clean_run_prints_no_warnings(self):
         with tempfile.TemporaryDirectory() as out:

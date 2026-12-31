@@ -238,6 +238,11 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(self._run(out, ["--type", "odd"]), 0)
             self.assertIn("1 item(s) have no author name", self.printed.getvalue())
             self.assertTrue(os.path.isfile(os.path.join(out, "index", "archive.json")))
+            authors = os.path.join(out, "authors.json")
+            with open(authors, "w", encoding="utf-8") as f:
+                f.write('{"10": "Jane Smith"}')
+            self.assertEqual(self._run(out, ["--type", "odd", "--authors", authors]), 0)
+            self.assertNotIn("skipped", self.printed.getvalue())
 
     def test_clean_run_prints_no_warnings(self):
         with tempfile.TemporaryDirectory() as out:

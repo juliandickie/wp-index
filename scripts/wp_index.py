@@ -269,7 +269,8 @@ _BUILDER_CUT = re.compile(r"\[/?(?:vc_|et_pb).*\Z", re.S)
 def _decode_raw_block(match):
     # WPBakery stores a raw HTML block as base64 over a percent-encoded string
     try:
-        decoded = urllib.parse.unquote(base64.b64decode(match.group(2)).decode("utf-8"))
+        encoded = re.sub(r"<[^>]*>", "", match.group(2))  # WordPress may wrap it in <p> or <br>
+        decoded = urllib.parse.unquote(base64.b64decode(encoded).decode("utf-8"))
         return "\n\n%s\n\n" % decoded
     except ValueError:
         return ""
@@ -301,7 +302,7 @@ def load_authors(path):
 
 def resolve_author(item, users_by_id):
     author_id = item.get("author")
-    if users_by_id and author_id in users_by_id:
+    if isinstance(author_id, int) and author_id in users_by_id:
         return users_by_id[author_id]
     embedded = (item.get("_embedded") or {}).get("author")
     if embedded and isinstance(embedded, list) and isinstance(embedded[0], dict) and embedded[0].get("name"):
@@ -765,7 +766,7 @@ def fetch_all(api_base, rest_base, headers, per_page=50, delay=1.0,
             data, resp_headers = fetch_json(url, headers, delay=delay)
         except (OSError, http.client.HTTPException, ValueError) as err:
             code = getattr(err, "code", None)
-            if code == 400:  # page beyond total
+            if code == 400 and page > 1:  # page beyond total
                 break
             if not extras or (code and code < 500):
                 raise

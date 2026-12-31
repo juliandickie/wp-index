@@ -326,6 +326,8 @@ class TestPageBuilders(unittest.TestCase):
         block = base64.b64encode(b"%3Cp%3ECall%20us%3C%2Fp%3E").decode()
         rec = self._record("<p>A[vc_raw_html]%s[/vc_raw_html]B</p>" % block)
         self.assertEqual(rec["content_markdown"], "A\n\nCall us\n\nB")
+        rec = self._record("<p>A[vc_raw_html]</p>\n<p>%s<br />\n%s</p>[/vc_raw_html]B" % (block[:8], block[8:]))
+        self.assertIn("Call us", rec["content_markdown"])
         rec = self._record("<p>A[vc_raw_html]!!![/vc_raw_html]B</p>")
         self.assertEqual(rec["content_markdown"], "A\n\nB")
 
@@ -676,6 +678,11 @@ class TestHttp(unittest.TestCase):
         for err in (http.client.IncompleteRead(b"x"), ValueError("non-JSON")):
             items, _, on = self._fetch_all_with(lambda p: err if "_embed" in p else None)
             self.assertEqual(([i["id"] for i in items], on), ([1, 2], False))
+
+    def test_fetch_all_refuses_a_400_on_the_first_page(self):
+        # a real end of the list is never page 1, and "no items" would orphan every file
+        items, _, on = self._fetch_all_with(lambda p: _http_error(500 if "_embed" in p else 400))
+        self.assertEqual((items.code, on), (400, True))
 
     def test_fetch_all_past_the_end_page_that_fails_only_with_embed(self):
         # no X-WP-TotalPages, and page 3 is a 500 with the extras but a plain 400 without

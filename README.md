@@ -110,7 +110,7 @@ The end of a run lists what the site did not give you, so nothing goes missing q
 
 - **No categories, tags or featured images.** A big or slow site can fail when it is asked for these with every page. The run then carries on without them and names the content types affected.
 
-- **Page-builder pages.** WPBakery and Divi pages come back with their layout shortcodes around the text. The shortcodes are removed, the text is kept, and the `page_builder` column marks the item. Text kept inside a shortcode's settings, such as a button label, is missing, so check those items against the live pages. `archive.json` keeps the original.
+- **Page-builder pages.** WPBakery and Divi pages come back with their layout shortcodes around the text. The shortcodes are removed, the text is kept, and the `page_builder` column marks the item. Text kept inside a shortcode's settings, such as a button label, is missing, and so is a shortcode shown as an example in an article. Check those items against the live pages. `archive.json` keeps the original.
 
 ## Authentication - Application Passwords
 

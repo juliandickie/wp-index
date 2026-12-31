@@ -106,7 +106,7 @@ The run resumes from checkpoints if interrupted, at per-post-type granularity, a
 
 The end of a run lists what the site did not give you, so nothing goes missing quietly.
 
-- **No author names.** Some security plugins hide the site's users, and items then say "Author 10". The run lists each id with one example page. Look up the names, put them in a file such as `{"10": "Jane Smith"}`, and run again with `--authors authors.json`.
+- **No author names.** Some security plugins hide the site's users, and items then say "Author 10". The run lists each id with one example page. Look up the names, put them in a file such as `{"10": "Jane Smith"}`, and run again with `--authors authors.json`. A name in the file wins over one the site gives.
 
 - **No categories, tags or featured images.** A big or slow site can fail when it is asked for these with every page. The run then carries on without them and names the content types affected.
 

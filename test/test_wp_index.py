@@ -1,10 +1,13 @@
+import base64
 import contextlib
 import csv
+import http.client
 import io
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -319,9 +322,22 @@ class TestPageBuilders(unittest.TestCase):
         rec = self._record("<p>[et_pb_section][et_pb_text]Hello[/et_pb_text][/et_pb_section]</p>")
         self.assertEqual((rec["content_markdown"], rec["page_builder"]), ("Hello", "divi"))
 
-    def test_encoded_raw_html_block_dropped(self):
-        rec = self._record("<p>A[vc_raw_html]JTNDcCUzRQ==[/vc_raw_html]B</p>")
-        self.assertEqual(rec["content_markdown"], "AB")
+    def test_raw_html_block_decoded(self):
+        block = base64.b64encode(b"%3Cp%3ECall%20us%3C%2Fp%3E").decode()
+        rec = self._record("<p>A[vc_raw_html]%s[/vc_raw_html]B</p>" % block)
+        self.assertEqual(rec["content_markdown"], "A\n\nCall us\n\nB")
+        rec = self._record("<p>A[vc_raw_html]!!![/vc_raw_html]B</p>")
+        self.assertEqual(rec["content_markdown"], "A\n\nB")
+
+    def test_blocks_do_not_run_together(self):
+        rec = self._record("<p>[et_pb_text]Hello[/et_pb_text][et_pb_text]World[/et_pb_text]</p>")
+        self.assertEqual(rec["content_markdown"], "Hello\n\nWorld")
+
+    def test_long_unclosed_shortcode_is_quick(self):
+        # 80 KB took 19 seconds when the pattern could split it two ways
+        started = time.monotonic()
+        self._record("<p>[vc_%s</p>" % ("a" * 1_000_000))
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_excerpt_cut_inside_a_shortcode(self):
         rec = self._record("<p>x</p>", "<p>%s Book now [/vc_column_text][vc_row type=&#8221;grid&#8230;</p>" % self.ROW)
@@ -656,6 +672,33 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(calls, [("1", True), ("1", False), ("2", False)])
         self.assertFalse(on)
 
+    def test_fetch_all_drops_embed_on_a_cut_off_or_unreadable_answer(self):
+        for err in (http.client.IncompleteRead(b"x"), ValueError("non-JSON")):
+            items, _, on = self._fetch_all_with(lambda p: err if "_embed" in p else None)
+            self.assertEqual(([i["id"] for i in items], on), ([1, 2], False))
+
+    def test_fetch_all_past_the_end_page_that_fails_only_with_embed(self):
+        # no X-WP-TotalPages, and page 3 is a 500 with the extras but a plain 400 without
+        def fake_fetch(url, headers, **kw):
+            page = int(urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["page"][0])
+            if page == 3:
+                raise _http_error(500 if "_embed" in url else 400)
+            return [{"id": page}], {}
+
+        embed = {"on": True}
+        with mock.patch("wp_index.fetch_json", side_effect=fake_fetch), \
+             mock.patch("wp_index.time.sleep"):
+            items = wp_index.fetch_all("https://x/wp-json/wp/v2", "posts", {}, delay=0, embed=embed)
+        self.assertEqual([i["id"] for i in items], [1, 2])
+        self.assertTrue(embed["on"])
+
+    def test_fetch_json_retries_cloudflare_errors_and_cut_off_answers(self):
+        for err in (_http_error(522), http.client.IncompleteRead(b"x")):
+            with mock.patch("wp_index.urllib.request.urlopen",
+                            side_effect=[err, self._ok_response(b"[1]")]), \
+                 mock.patch("wp_index.time.sleep"):
+                self.assertEqual(wp_index.fetch_json("https://x", {})[0], [1])
+
     def test_fetch_all_keeps_embed_when_the_endpoint_itself_is_broken(self):
         items, _, on = self._fetch_all_with(lambda p: _http_error(500))
         self.assertIsInstance(items, urllib.error.HTTPError)
@@ -717,6 +760,21 @@ class TestHttp(unittest.TestCase):
             users = wp_index.fetch_users("https://x/wp-json/wp/v2", {}, delay=0)
         self.assertEqual(users, {1: "A"})
         self.assertEqual(seq["n"], 2)
+
+
+class TestReservedNames(unittest.TestCase):
+    def test_a_post_cannot_take_the_name_of_a_repo_file(self):
+        # undated, because a date in front already makes the name different
+        records = [{"id": 5, "slug": "CLAUDE", "title": "x"}, {"id": 6, "slug": "readme", "title": "x"}]
+        with tempfile.TemporaryDirectory() as d:
+            mine = os.path.join(d, "posts", "CLAUDE.md")
+            os.makedirs(os.path.dirname(mine))
+            with open(mine, "w", encoding="utf-8") as f:
+                f.write("mine")
+            paths = wp_index.write_markdown_files(d, "posts", records)
+            self.assertEqual([os.path.basename(p) for p in paths], ["CLAUDE_5.md", "readme_6.md"])
+            with open(mine, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "mine")
 
 
 class TestOrphans(unittest.TestCase):

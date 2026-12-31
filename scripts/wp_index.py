@@ -8,6 +8,7 @@ import argparse
 import base64
 import csv
 import html
+import http.client
 import json
 import os
 import re
@@ -260,9 +261,18 @@ def html_to_markdown(html_str):
 # Page builders register their shortcodes on front-end page loads only, so the
 # REST response carries the raw tags around the text.
 PAGE_BUILDERS = {"vc_": "wpbakery", "et_pb_": "divi"}
-_BUILDER_TAG = re.compile(r"\[/?(vc_|et_pb_)\w*[^\[\]]*\]")
-_BUILDER_ENCODED = re.compile(r"\[(vc_raw_html|vc_raw_js)\b[^\[\]]*\][^\[\]]*\[/\1\]")
-_BUILDER_CUT = re.compile(r"\[/?(?:vc_|et_pb_).*\Z", re.S)
+_BUILDER_TAG = re.compile(r"\[/?(vc_|et_pb_)[^\[\]]*\]")
+_BUILDER_RAW = re.compile(r"\[(vc_raw_html|vc_raw_js)\b[^\[\]]*\]([^\[\]]*)\[/\1\]")
+_BUILDER_CUT = re.compile(r"\[/?(?:vc_|et_pb).*\Z", re.S)
+
+
+def _decode_raw_block(match):
+    # WPBakery stores a raw HTML block as base64 over a percent-encoded string
+    try:
+        decoded = urllib.parse.unquote(base64.b64decode(match.group(2)).decode("utf-8"))
+        return "\n\n%s\n\n" % decoded
+    except ValueError:
+        return ""
 
 
 def strip_page_builder(html_str):
@@ -270,8 +280,9 @@ def strip_page_builder(html_str):
     found = _BUILDER_TAG.search(html_str)
     if not found:
         return html_str, ""
-    html_str = _BUILDER_ENCODED.sub("", html_str)  # base64, not readable text
-    return _BUILDER_TAG.sub("", html_str), PAGE_BUILDERS[found.group(1)]
+    html_str = _BUILDER_RAW.sub(_decode_raw_block, html_str)
+    # every builder element is a block of its own, so its text must not run on
+    return _BUILDER_TAG.sub("\n\n", html_str), PAGE_BUILDERS[found.group(1)]
 
 
 def load_authors(path):
@@ -491,7 +502,7 @@ def write_markdown_files(out_dir, type_name, records):
                 or slugify(r.get("title", "")) or str(r.get("id")))
         base = ("%s_%s" % (date_part, slug)) if date_part else slug
         name = base + ".md"
-        if name in used:
+        if name in used or name.lower() in REPO_FILES:
             name = "%s_%s.md" % (base, r.get("id"))
         used.add(name)
         path = os.path.join(type_dir, name)
@@ -513,9 +524,9 @@ ORPHAN_README = (
 )
 
 
-# Files a repo keeps beside the extracted content; they never came from the site.
-# Dotfiles are left alone too.
-REPO_FILES = {"CLAUDE.md", "README.md", "AGENTS.md"}
+# Files a repo keeps beside the extracted content, in lower case. No extracted item
+# may take one of these names, and dotfiles are left alone too.
+REPO_FILES = {"claude.md", "readme.md", "agents.md"}
 
 
 def reconcile_orphans(type_dir, written_paths, orphan_root):
@@ -540,7 +551,7 @@ def reconcile_orphans(type_dir, written_paths, orphan_root):
         path = os.path.join(type_dir, name)
         if not name.endswith(".md") or not os.path.isfile(path):
             continue
-        if name in REPO_FILES or name.startswith("."):
+        if name.lower() in REPO_FILES or name.startswith("."):
             continue
         if os.path.realpath(path) in written:
             continue
@@ -709,7 +720,7 @@ def fetch_json(url, headers, max_retries=4, delay=1.0):
                         % url
                     ) from None
         except urllib.error.HTTPError as err:
-            if err.code in (429, 500, 502, 503, 504):
+            if err.code == 429 or err.code >= 500:
                 retry_after = err.headers.get("Retry-After") if err.headers else None
                 try:
                     wait = float(retry_after)
@@ -720,8 +731,8 @@ def fetch_json(url, headers, max_retries=4, delay=1.0):
                 time.sleep(min(wait, 30))
                 continue
             raise
-        except OSError as err:
-            # URLError, TimeoutError, ConnectionError and other socket errors are
+        except (OSError, http.client.HTTPException) as err:
+            # HTTPException is a response cut off part way. URLError, TimeoutError, ConnectionError and other socket errors are
             # transient; retry with exponential backoff. TimeoutError is an OSError
             # but NOT a URLError, so it must be caught here (a read timeout on a slow
             # embed-heavy response would otherwise escape and crash the whole run).
@@ -739,27 +750,32 @@ def fetch_all(api_base, rest_base, headers, per_page=50, delay=1.0,
     fails with it and loads without it, embed["on"] goes False for good.
     """
     embed = {"on": True} if embed is None else embed
+    extras, extras_error = embed["on"], None
     items = []
     seen_ids = set()
     page = 1
     status = "any" if include_drafts else "publish"
     while True:
         params = {"per_page": per_page, "page": page, "status": status}
+        if extras:
+            params["_embed"] = "1"
         url = "%s/%s?%s" % (api_base, rest_base, urllib.parse.urlencode(params))
         try:
-            data, resp_headers = fetch_json(url + "&_embed=1" if embed["on"] else url,
-                                            headers, delay=delay)
-        except OSError as err:  # HTTP errors, timeouts and dropped connections
+            data, resp_headers = fetch_json(url, headers, delay=delay)
+        except (OSError, http.client.HTTPException, ValueError) as err:
             code = getattr(err, "code", None)
             if code == 400:  # page beyond total
                 break
-            if not embed["on"] or (code and code < 500):
+            if not extras or (code and code < 500):
                 raise
-            data, resp_headers = fetch_json(url, headers, delay=delay)
+            extras, extras_error = False, err  # try this page again without them
+            continue
+        if extras_error:
             embed["on"] = False
             log("  WARNING: %s page %d failed with embedded extras (%s) and loaded "
                 "without them; leaving them out for the rest of this run."
-                % (rest_base, page, err))
+                % (rest_base, page, extras_error))
+            extras_error = None
         if not data:
             break
         # a post published mid-crawl shifts pagination, so later pages can
@@ -973,8 +989,9 @@ def main(argv=None):
                 print("  WARNING: skipped %s item id=%s (%s)" % (rest_base, item.get("id"), err))
                 continue
             records.append(record)
-            if record["author"] == "Author %s" % item.get("author"):
-                unnamed_authors.setdefault(item["author"], []).append(record["url"])
+            author_id = str(item.get("author"))
+            if record["author"] == "Author %s" % author_id:
+                unnamed_authors.setdefault(author_id, []).append(record["url"])
         records_by_type[safe_type] = records
         # the archive is the backup surface; keep the raw API items so nothing
         # (custom fields, media ids, taxonomy, original HTML) is lost

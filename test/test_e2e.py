@@ -88,6 +88,8 @@ class FakeWordPress(BaseHTTPRequestHandler):
             if "_embed=" in self.path:
                 return self._json({"code": "internal_error"}, status=500)
             return self._json([HEAVY], total_pages=1)
+        if path == "/wp-json/wp/v2/odd":
+            return self._json([dict(HEAVY, author={"id": 10})], total_pages=1)
         if path == "/wp-json/wp/v2/broken":
             return self._json({"code": "internal_error"}, status=500)
         return self._json({"code": "rest_no_route"}, status=400)
@@ -230,6 +232,12 @@ class TestEndToEnd(unittest.TestCase):
             self.assertIn('author: "Jane Smith"',
                           self._read(os.path.join(out, "heavy", "2024-05-01_heavy.md")))
             self.assertNotIn("no author name", self.printed.getvalue())
+
+    def test_author_that_is_not_a_number_does_not_stop_the_run(self):
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(self._run(out, ["--type", "odd"]), 0)
+            self.assertIn("1 item(s) have no author name", self.printed.getvalue())
+            self.assertTrue(os.path.isfile(os.path.join(out, "index", "archive.json")))
 
     def test_clean_run_prints_no_warnings(self):
         with tempfile.TemporaryDirectory() as out:

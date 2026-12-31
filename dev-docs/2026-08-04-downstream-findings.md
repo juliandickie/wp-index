@@ -6,6 +6,8 @@ Dated, additive notes from using wp-index in the field. Newest first. These are 
 
 ## 2026-12-21 - page-builder pages come back as raw shortcodes
 
+**Fixed 2027-01-01.** WPBakery and Divi shortcodes are removed, the inner text stays, and the item is marked in the `page_builder` column and the run summary. Text kept in a shortcode's settings is still missing.
+
 **Found in** pro-marketing-web-agency, clients/honour-health/research/ingest/wp-2026-12-21/, against honourhealth.com.au (v0.2.3, WordPress 4.9.26, WPBakery js_composer with the Bridge theme).
 
 **Behaviour.** For every page built with WPBakery, the extracted body is the raw `[vc_row]`, `[vc_column]` and `[vc_column_text]` shortcodes with the text inside them, not rendered HTML. Seven of the nine pages carried them (2 to 18 shortcodes each); the eight posts, written in the classic editor, came back clean. Word counts and SEO scores on those pages are therefore inflated or wrong, and the text is not usable as copy without stripping.
@@ -20,6 +22,8 @@ Dated, additive notes from using wp-index in the field. Newest first. These are 
 
 ## 2026-10-15 - a blocked users endpoint leaves every author as "Author N"
 
+**Fixed 2027-01-01.** `--authors <file.json>` supplies the names, and the run summary counts the unnamed items for each author id with an example page. Reading bylines from the page was not built.
+
 **Found in** pro-marketing-web-agency, clients/wide-bay-kids/research/ingest/, against widebaykids.com.au (v0.2.2, then v0.2.3).
 
 **Behaviour.** The site's security plugin answers /wp-json/wp/v2/users and /users/me with a 302 to the homepage, even for a valid Application Password, and anonymous requests get a 403 at the host's edge. 0.2.3 already handles the credential check by falling back to a draft-posts query. But `fetch_users` still returns an empty map, and `_embedded.author` is empty too, so `resolve_author` writes "Author 10" on 2,165 of 2,361 items. welcometobundaberg.com, on the same host and plugins, did embed the author name, so the embed is not reliably blocked.
@@ -31,6 +35,8 @@ Dated, additive notes from using wp-index in the field. Newest first. These are 
 ---
 
 ## 2026-08-04 - `reconcile_orphans` sweeps non-content files into `orphaned/`
+
+**Fixed 2027-01-01.** `CLAUDE.md`, `README.md`, `AGENTS.md` and dotfiles stay put (`REPO_FILES`). Vendored copies need the new file.
 
 **Found in** `idd-blog-index`, running v0.2.2 vendored, against both the main site and the academy.
 
@@ -59,6 +65,8 @@ A caller-supplied `ignore` set would be more flexible than a hardcoded list, sin
 ---
 
 ## 2026-08-04 - `_embed` is a reliability risk on large or slow WordPress sites
+
+**Fixed 2027-01-01.** The first page that fails with `_embed` and loads without it turns `_embed` off for the rest of the run, and the summary names the content types affected.
 
 **Found in** `idd-blog-index`'s academy extractor (not wp-index code itself, but relevant to anything built on this pattern).
 

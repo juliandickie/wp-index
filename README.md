@@ -76,6 +76,7 @@ Output lands in `./example.com-wp-index/` by default. The full layout is below.
 | `--per-page` | `50` | Items per API page (max 100, WordPress limit) |
 | `--drafts` | off | Include drafts and private items (requires auth) |
 | `--no-score` | off | Skip the SEO score calculation |
+| `--authors` | off | JSON file of author names by id, for a site that hides its users |
 
 `--type all` reads `/wp-json/wp/v2/types` and pulls every public post type, so the same tool covers a blog, a WooCommerce shop (`products`), or a LearnDash academy (`sfwd-courses`).
 
@@ -98,6 +99,18 @@ Output lands in `./example.com-wp-index/` by default. The full layout is below.
 ```
 
 The run resumes from checkpoints if interrupted, at per-post-type granularity, and clears them after a completed run so the next one fetches fresh data. Use `--fresh` to force a refetch at any time.
+
+`CLAUDE.md`, `README.md`, `AGENTS.md` and dotfiles inside a type folder are yours, so a run leaves them where they are.
+
+## When a site holds something back
+
+The end of a run lists what the site did not give you, so nothing goes missing quietly.
+
+- **No author names.** Some security plugins hide the site's users, and items then say "Author 10". The run lists each id with one example page. Look up the names, put them in a file such as `{"10": "Jane Smith"}`, and run again with `--authors authors.json`.
+
+- **No categories, tags or featured images.** A big or slow site can fail when it is asked for these with every page. The run then carries on without them and names the content types affected.
+
+- **Page-builder pages.** WPBakery and Divi pages come back with their layout shortcodes around the text. The shortcodes are removed, the text is kept, and the `page_builder` column marks the item. Text kept inside a shortcode's settings, such as a button label, is missing, so check those items against the live pages. `archive.json` keeps the original.
 
 ## Authentication - Application Passwords
 

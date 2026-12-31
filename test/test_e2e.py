@@ -65,6 +65,12 @@ PAGE = dict(POST, id=301, slug="about",
             excerpt={"rendered": "<p>a</p>"}, yoast_head_json=None)
 
 
+# what a page-builder item looks like when the site cannot serve the extras
+HEAVY = dict(PAGE, id=401, slug="heavy", author=10,
+             content={"rendered": "<p>[vc_row][vc_column_text]Hello[/vc_column_text][/vc_row]</p>"})
+del HEAVY["_embedded"]
+
+
 class FakeWordPress(BaseHTTPRequestHandler):
     hits = {"posts": 0}
 
@@ -77,6 +83,11 @@ class FakeWordPress(BaseHTTPRequestHandler):
             return self._json([POST, EVIL], total_pages=1)
         if path == "/wp-json/wp/v2/pages":
             return self._json([PAGE], total_pages=1)
+        if path == "/wp-json/wp/v2/heavy":
+            # a slow site: fails whenever the embedded extras are asked for
+            if "_embed=" in self.path:
+                return self._json({"code": "internal_error"}, status=500)
+            return self._json([HEAVY], total_pages=1)
         if path == "/wp-json/wp/v2/broken":
             return self._json({"code": "internal_error"}, status=500)
         return self._json({"code": "rest_no_route"}, status=400)
@@ -119,8 +130,9 @@ class TestEndToEnd(unittest.TestCase):
         # blank creds so a developer's shell env cannot leak auth into the run
         env = {"WP_USER": "", "WP_APP_PASSWORD": ""}
         argv = ["--site", self.site, "--out", out, "--delay", "0"] + list(extra)
+        self.printed = io.StringIO()
         with mock.patch.dict(os.environ, env), \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(self.printed):
             return wp_index.main(argv)
 
     def test_full_extraction(self):
@@ -189,6 +201,41 @@ class TestEndToEnd(unittest.TestCase):
             # the good type's output was still written before the failure
             self.assertTrue(os.path.isfile(
                 os.path.join(out, "posts", "2024-05-01_scanner-review.md")))
+
+    def test_summary_reports_what_is_missing(self):
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(self._run(out, ["--type", "heavy"]), 0)
+            printed = self.printed.getvalue()
+            self.assertIn("no categories, tags or featured images: heavy", printed)
+            self.assertIn("1 item(s) have no author name", printed)
+            self.assertIn("Author 10: 1 item(s), for example https://fake.test/scanner-review/", printed)
+            self.assertIn("1 item(s) were built with a page builder (wpbakery)", printed)
+            with open(os.path.join(out, "index", "heavy-index.csv"), encoding="utf-8") as f:
+                row = next(csv.DictReader(f))
+            self.assertEqual((row["page_builder"], row["author"]), ("wpbakery", "Author 10"))
+
+    def test_resumed_run_still_reports_missing_extras(self):
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(self._run(out, ["--type", "heavy,broken"]), 1)
+            self.assertEqual(self._run(out, ["--type", "heavy,broken"]), 1)
+            self.assertIn("Loaded checkpoint for heavy", self.printed.getvalue())
+            self.assertIn("no categories, tags or featured images: heavy", self.printed.getvalue())
+
+    def test_authors_file_names_the_author(self):
+        with tempfile.TemporaryDirectory() as out:
+            authors = os.path.join(out, "authors.json")
+            with open(authors, "w", encoding="utf-8") as f:
+                f.write('{"10": "Jane Smith"}')
+            self.assertEqual(self._run(out, ["--type", "heavy", "--authors", authors]), 0)
+            self.assertIn('author: "Jane Smith"',
+                          self._read(os.path.join(out, "heavy", "2024-05-01_heavy.md")))
+            self.assertNotIn("no author name", self.printed.getvalue())
+
+    def test_clean_run_prints_no_warnings(self):
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(self._run(out, ["--type", "posts,pages"]), 0)
+            self.assertNotIn("WARNING", self.printed.getvalue())
+            self.assertNotIn("NOTE", self.printed.getvalue())
 
 
 if __name__ == "__main__":

@@ -6,10 +6,16 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.parse
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import wp_index  # noqa: E402
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("https://x", code, "err", {}, None)
 
 
 class TestSlugify(unittest.TestCase):
@@ -290,6 +296,46 @@ class TestBuildRecord(unittest.TestCase):
         self.assertEqual(without["seo_meta_source"], "excerpt")
         # fixture excerpt is 26 chars (+20); the yoast description is 100 (+40)
         self.assertEqual(with_yoast["seo_score"] - without["seo_score"], 20)
+
+
+class TestPageBuilders(unittest.TestCase):
+    # quotes arrive as entities, as WPBakery pages really come back over REST
+    ROW = "[vc_row css=&#8221;.a{margin-top: 3px;}&#8221;][vc_column][vc_column_text]"
+
+    def _record(self, content, excerpt=""):
+        return wp_index.build_record(
+            {"id": 1, "slug": "about", "content": {"rendered": content},
+             "excerpt": {"rendered": excerpt}}, "pages", {}, None, True)
+
+    def test_shortcodes_removed_and_inner_text_kept(self):
+        rec = self._record("<p>%s</p>\n<h2>Our clinic</h2>\n<p>Open daily."
+                           "[/vc_column_text][/vc_column][/vc_row]</p>" % self.ROW)
+        self.assertEqual(rec["content_markdown"], "## Our clinic\n\nOpen daily.")
+        self.assertEqual(rec["word_count"], 5)
+        self.assertEqual(rec["page_builder"], "wpbakery")
+        self.assertIn("page_builder: wpbakery", wp_index.markdown_for_record(rec))
+
+    def test_divi(self):
+        rec = self._record("<p>[et_pb_section][et_pb_text]Hello[/et_pb_text][/et_pb_section]</p>")
+        self.assertEqual((rec["content_markdown"], rec["page_builder"]), ("Hello", "divi"))
+
+    def test_encoded_raw_html_block_dropped(self):
+        rec = self._record("<p>A[vc_raw_html]JTNDcCUzRQ==[/vc_raw_html]B</p>")
+        self.assertEqual(rec["content_markdown"], "AB")
+
+    def test_excerpt_cut_inside_a_shortcode(self):
+        rec = self._record("<p>x</p>", "<p>%s Book now [/vc_column_text][vc_row type=&#8221;grid&#8230;</p>" % self.ROW)
+        self.assertEqual(rec["excerpt"], "Book now")
+
+    def test_unclosed_shortcode_in_a_body_does_not_eat_the_rest(self):
+        rec = self._record("<p>Type [vc_row to start.</p><p>Then save.</p>")
+        self.assertIn("Then save.", rec["content_markdown"])
+
+    def test_other_brackets_untouched(self):
+        rec = self._record("<p>See [1] and [gallery ids=2].</p>")
+        self.assertEqual(rec["content_markdown"], "See [1] and [gallery ids=2].")
+        self.assertEqual(rec["page_builder"], "")
+        self.assertNotIn("page_builder", wp_index.markdown_for_record(rec))
 
 
 class TestMetadataExtraction(unittest.TestCase):
@@ -576,6 +622,50 @@ class TestHttp(unittest.TestCase):
             items = wp_index.fetch_all("https://x/wp-json/wp/v2", "posts", {}, per_page=2, delay=0)
         self.assertEqual([i["id"] for i in items], [1, 2, 3])
 
+    def _fetch_all_with(self, fail_when):
+        """Two pages of one item; fail_when(params) returns an exception to raise, or None."""
+        calls, embed = [], {"on": True}
+
+        def fake_fetch(url, headers, **kw):
+            params = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+            calls.append((params["page"], "_embed" in params))
+            err = fail_when(params)
+            if err:
+                raise err
+            return [{"id": int(params["page"])}], {"x-wp-totalpages": "2"}
+
+        with mock.patch("wp_index.fetch_json", side_effect=fake_fetch), \
+             mock.patch("wp_index.time.sleep"):
+            try:
+                items = wp_index.fetch_all("https://x/wp-json/wp/v2", "posts", {}, delay=0, embed=embed)
+            except Exception as err:
+                items = err
+        return items, calls, embed["on"]
+
+    def test_fetch_all_drops_embed_when_it_times_out(self):
+        items, calls, on = self._fetch_all_with(
+            lambda p: TimeoutError("slow") if "_embed" in p and p["page"] == "2" else None)
+        self.assertEqual([i["id"] for i in items], [1, 2])
+        self.assertEqual(calls, [("1", True), ("2", True), ("2", False)])
+        self.assertFalse(on)
+
+    def test_fetch_all_drops_embed_on_server_error_for_the_rest_of_the_run(self):
+        items, calls, on = self._fetch_all_with(
+            lambda p: _http_error(500) if "_embed" in p else None)
+        self.assertEqual([i["id"] for i in items], [1, 2])
+        self.assertEqual(calls, [("1", True), ("1", False), ("2", False)])
+        self.assertFalse(on)
+
+    def test_fetch_all_keeps_embed_when_the_endpoint_itself_is_broken(self):
+        items, _, on = self._fetch_all_with(lambda p: _http_error(500))
+        self.assertIsInstance(items, urllib.error.HTTPError)
+        self.assertTrue(on)
+
+    def test_fetch_all_does_not_blame_embed_for_a_refusal(self):
+        for code in (401, 403, 429):
+            items, calls, on = self._fetch_all_with(lambda p: _http_error(code))
+            self.assertEqual((items.code, len(calls), on), (code, 1, True))
+
     def test_verify_auth_accepts_valid_user(self):
         with mock.patch("wp_index.fetch_json", return_value=({"id": 5, "name": "j"}, {})):
             self.assertTrue(wp_index.verify_auth("https://x/wp-json/wp/v2", {}))
@@ -650,6 +740,15 @@ class TestOrphans(unittest.TestCase):
                 os.path.join(orphan_root, "posts", "2023-01-01_gone.md")))
             self.assertTrue(os.path.isfile(os.path.join(orphan_root, "README.md")))
 
+    def test_repo_files_stay_put(self):
+        with tempfile.TemporaryDirectory() as d:
+            type_dir = os.path.join(d, "posts")
+            os.makedirs(type_dir)
+            for name in ("CLAUDE.md", "README.md", "AGENTS.md", ".notes.md", "2023-01-01_gone.md"):
+                self._write(type_dir, name)
+            moved = wp_index.reconcile_orphans(type_dir, [], os.path.join(d, "orphaned"))
+            self.assertEqual(moved, ["2023-01-01_gone.md"])
+
     def test_non_md_files_ignored(self):
         with tempfile.TemporaryDirectory() as d:
             type_dir = os.path.join(d, "posts")
@@ -714,6 +813,23 @@ class TestKnowledgeBaseWriter(unittest.TestCase):
             leftovers = [n for n in os.listdir(os.path.join(d, "index"))
                          if n.startswith("knowledge-base-")]
             self.assertEqual(leftovers, [])
+
+
+class TestAuthorsFile(unittest.TestCase):
+    def _load(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "authors.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            return wp_index.load_authors(path)
+
+    def test_ids_become_numbers(self):
+        self.assertEqual(self._load('{"10": "Jane Smith"}'), {10: "Jane Smith"})
+
+    def test_bad_files_raise(self):
+        for text in ("not json", "[1]", '{"ten": "Jane"}', '{"10": ""}', '{"10": 5}'):
+            with self.assertRaises(ValueError, msg=text):
+                self._load(text)
 
 
 class TestMainValidation(unittest.TestCase):

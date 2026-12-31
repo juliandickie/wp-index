@@ -33,6 +33,8 @@ Common variations:
 
 - Include drafts and private items - `--drafts` (requires auth, see below).
 
+- Name the authors on a site that hides its users - `--authors authors.json`, a file such as `{"10": "Jane Smith"}`.
+
 ## Authentication (optional)
 
 Published content needs no auth. To include drafts and private items, or to get reliable author names, set a WordPress Application Password as environment variables before running:
@@ -61,5 +63,9 @@ Written under the output directory (default `./<domain>-wp-index`):
 - `orphaned/<type>/` - Markdown files from earlier runs whose items no longer exist on the site (moved here, not deleted).
 
 The SEO score uses the real Yoast meta description when the site exposes one; otherwise it scores the excerpt as a proxy, and the `seo_meta_source` column records which one was scored.
+
+Pass on every WARNING and NOTE from the end of the run. They say what the site held back - author names ("Author 10"), categories, tags and featured images, or text inside page-builder settings. For missing author names, the run prints one example page per author id. Read the byline there, write the `--authors` file and run again. For page-builder items (`page_builder` column), check the text against the live page before anyone uses it as copy.
+
+`CLAUDE.md`, `README.md`, `AGENTS.md` and dotfiles in a type folder are never moved to `orphaned/`.
 
 The run is read-only against the site. If interrupted it resumes from the last fully fetched post type, and a completed run clears its checkpoints so the next run fetches fresh data. It uses a one-second default delay between requests to stay polite; raise it with `--delay` on rate-limited hosts.

@@ -494,16 +494,17 @@ def write_markdown_files(out_dir, type_name, records):
     paths = []
     used = set()
     for r in records:
-        # date and slug come from the remote site; sanitise before they touch paths
+        # date, slug and id come from the remote site; sanitise before they touch paths
+        item_id = safe_path_part(str(r.get("id")))
         date_part = (r.get("date") or "")[:10]
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_part):
             date_part = ""
         slug = (safe_path_part(r.get("slug", ""))
-                or slugify(r.get("title", "")) or str(r.get("id")))
+                or slugify(r.get("title", "")) or item_id or "item")
         base = ("%s_%s" % (date_part, slug)) if date_part else slug
         name = base + ".md"
         if name in used or name.lower() in REPO_FILES:
-            name = "%s_%s.md" % (base, r.get("id"))
+            name = "%s_%s.md" % (base, item_id)
         used.add(name)
         path = os.path.join(type_dir, name)
         with open(path, "w", encoding="utf-8") as f:

@@ -777,6 +777,16 @@ class TestReservedNames(unittest.TestCase):
                 self.assertEqual(f.read(), "mine")
 
 
+    def test_a_hostile_id_stays_inside_the_type_folder(self):
+        for slug, item_id in (("CLAUDE", "/../CLAUDE"), ("CLAUDE", "/../../../evil"), ("", "../../evil")):
+            with tempfile.TemporaryDirectory() as d:
+                paths = wp_index.write_markdown_files(
+                    d, "posts", [{"id": item_id, "slug": slug, "title": ""}])
+                self.assertEqual(os.path.dirname(paths[0]), os.path.join(d, "posts"))
+                self.assertNotIn(os.path.basename(paths[0]).lower(), wp_index.REPO_FILES)
+                self.assertEqual(os.listdir(os.path.join(d, "posts")), [os.path.basename(paths[0])])
+
+
 class TestOrphans(unittest.TestCase):
     def _write(self, dirpath, name, text="x"):
         with open(os.path.join(dirpath, name), "w", encoding="utf-8") as f:

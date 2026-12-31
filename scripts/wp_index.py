@@ -8,6 +8,7 @@ import argparse
 import base64
 import csv
 import html
+import http.client
 import json
 import os
 import re
@@ -257,9 +258,51 @@ def html_to_markdown(html_str):
     return text.strip()
 
 
+# Page builders register their shortcodes on front-end page loads only, so the
+# REST response carries the raw tags around the text.
+PAGE_BUILDERS = {"vc_": "wpbakery", "et_pb_": "divi"}
+_BUILDER_TAG = re.compile(r"\[/?(vc_|et_pb_)[^\[\]]*\]")
+_BUILDER_RAW = re.compile(r"\[(vc_raw_html|vc_raw_js)\b[^\[\]]*\]([^\[\]]*)\[/\1\]")
+_BUILDER_CUT = re.compile(r"\[/?(?:vc_|et_pb).*\Z", re.S)
+
+
+def _decode_raw_block(match):
+    # WPBakery stores a raw HTML block as base64 over a percent-encoded string
+    try:
+        encoded = re.sub(r"<[^>]*>", "", match.group(2))  # WordPress may wrap it in <p> or <br>
+        decoded = urllib.parse.unquote(base64.b64decode(encoded).decode("utf-8"))
+        return "\n\n%s\n\n" % decoded
+    except ValueError:
+        return ""
+
+
+def strip_page_builder(html_str):
+    """Return (html without page-builder shortcodes, builder name or "")."""
+    found = _BUILDER_TAG.search(html_str)
+    if not found:
+        return html_str, ""
+    html_str = _BUILDER_RAW.sub(_decode_raw_block, html_str)
+    # every builder element is a block of its own, so its text must not run on
+    return _BUILDER_TAG.sub("\n\n", html_str), PAGE_BUILDERS[found.group(1)]
+
+
+def load_authors(path):
+    """Read an --authors file, {"<author id>": "<name>"}. Raises ValueError or OSError."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError('expected an object such as {"10": "Jane Smith"}')
+    authors = {}
+    for author_id, name in data.items():
+        if not author_id.isdigit() or not isinstance(name, str) or not name.strip():
+            raise ValueError("expected a number and a name, got %r: %r" % (author_id, name))
+        authors[int(author_id)] = name.strip()
+    return authors
+
+
 def resolve_author(item, users_by_id):
     author_id = item.get("author")
-    if users_by_id and author_id in users_by_id:
+    if isinstance(author_id, int) and author_id in users_by_id:
         return users_by_id[author_id]
     embedded = (item.get("_embedded") or {}).get("author")
     if embedded and isinstance(embedded, list) and isinstance(embedded[0], dict) and embedded[0].get("name"):
@@ -316,6 +359,11 @@ def build_record(item, type_name, users_by_id, since_date, do_score):
     content_html = (item.get("content") or {}).get("rendered", "") or ""
     excerpt_html = (item.get("excerpt") or {}).get("rendered", "") or ""
     slug = item.get("slug", "") or ""
+    content_html, page_builder = strip_page_builder(content_html)
+    excerpt_html, in_excerpt = strip_page_builder(excerpt_html)
+    if page_builder or in_excerpt:
+        # WordPress cuts a long excerpt, often in the middle of a shortcode
+        excerpt_html = _BUILDER_CUT.sub("", excerpt_html)
     content_md = html_to_markdown(content_html)
     excerpt_md = html_to_markdown(excerpt_html)
     categories, tags = extract_terms(item)
@@ -335,6 +383,7 @@ def build_record(item, type_name, users_by_id, since_date, do_score):
         "featured_image": extract_featured_image(item),
         "excerpt": excerpt_md,
         "word_count": len(content_md.split()),
+        "page_builder": page_builder,
         "content_markdown": content_md,
         "stale": is_stale(item.get("modified", ""), since_date),
     }
@@ -354,6 +403,7 @@ CSV_FIELDS = [
     "id", "type", "title", "slug", "status", "url", "date", "modified",
     "author", "categories", "tags", "featured_image", "word_count",
     "seo_score", "seo_grade", "seo_meta_source", "stale",
+    "page_builder",
 ]
 
 
@@ -388,6 +438,8 @@ def markdown_for_record(record):
         if record.get("seo_meta_source"):
             lines.append("seo_meta_source: %s" % record["seo_meta_source"])
     lines.append("stale: %s" % ("true" if record.get("stale") else "false"))
+    if record.get("page_builder"):
+        lines.append("page_builder: %s" % record["page_builder"])
     lines.append("---")
     body = "# %s\n\n%s\n" % (record.get("title", ""), record.get("content_markdown", ""))
     return "\n".join(lines) + "\n\n" + body
@@ -443,16 +495,17 @@ def write_markdown_files(out_dir, type_name, records):
     paths = []
     used = set()
     for r in records:
-        # date and slug come from the remote site; sanitise before they touch paths
+        # date, slug and id come from the remote site; sanitise before they touch paths
+        item_id = safe_path_part(str(r.get("id")))
         date_part = (r.get("date") or "")[:10]
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_part):
             date_part = ""
         slug = (safe_path_part(r.get("slug", ""))
-                or slugify(r.get("title", "")) or str(r.get("id")))
+                or slugify(r.get("title", "")) or item_id or "item")
         base = ("%s_%s" % (date_part, slug)) if date_part else slug
         name = base + ".md"
-        if name in used:
-            name = "%s_%s.md" % (base, r.get("id"))
+        if name in used or name.lower() in REPO_FILES:
+            name = "%s_%s.md" % (base, item_id)
         used.add(name)
         path = os.path.join(type_dir, name)
         with open(path, "w", encoding="utf-8") as f:
@@ -473,11 +526,17 @@ ORPHAN_README = (
 )
 
 
+# Files a repo keeps beside the extracted content, in lower case. No extracted item
+# may take one of these names, and dotfiles are left alone too.
+REPO_FILES = {"claude.md", "readme.md", "agents.md"}
+
+
 def reconcile_orphans(type_dir, written_paths, orphan_root):
     """Move stale Markdown files out of a type directory.
 
-    Anything in type_dir that this run did not write is no longer visible to
-    this run (deleted, private/draft without auth, or renamed). Moved, never
+    Anything in type_dir that this run did not write, apart from REPO_FILES and
+    dotfiles, is no longer visible to this run (deleted, private/draft without
+    auth, or renamed). Moved, never
     deleted, into orphan_root/<type>/ so a long-lived output directory cannot
     silently drift from reality.
     """
@@ -493,6 +552,8 @@ def reconcile_orphans(type_dir, written_paths, orphan_root):
     for name in sorted(os.listdir(type_dir)):
         path = os.path.join(type_dir, name)
         if not name.endswith(".md") or not os.path.isfile(path):
+            continue
+        if name.lower() in REPO_FILES or name.startswith("."):
             continue
         if os.path.realpath(path) in written:
             continue
@@ -574,7 +635,7 @@ def checkpoint_path(checkpoint_dir, name):
     return os.path.join(checkpoint_dir, "%s.json" % name)
 
 
-def save_checkpoint(checkpoint_dir, name, items):
+def save_checkpoint(checkpoint_dir, name, items, embedded=True):
     # Checkpoints are per-type, written only after a type fully completes, so
     # an interrupted run restarts the in-flight type from page 1. Per-page
     # resume was considered and consciously deferred: it only pays off at
@@ -582,6 +643,7 @@ def save_checkpoint(checkpoint_dir, name, items):
     os.makedirs(checkpoint_dir, exist_ok=True)
     payload = {
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "embedded": embedded,
         "items": items,
     }
     with open(checkpoint_path(checkpoint_dir, name), "w", encoding="utf-8") as f:
@@ -589,7 +651,10 @@ def save_checkpoint(checkpoint_dir, name, items):
 
 
 def load_checkpoint(checkpoint_dir, name):
-    """Return {"items": [...], "fetched_at": str-or-None}, or None if absent/corrupt.
+    """Return {"items": [...], "fetched_at": str-or-None, "embedded": bool}, or None.
+
+    None means absent or corrupt. "embedded" is False when the site could not
+    serve the embedded extras for these items.
 
     Pre-0.2 checkpoints were a bare item list with no timestamp; accept both.
     """
@@ -602,9 +667,10 @@ def load_checkpoint(checkpoint_dir, name):
     except (json.JSONDecodeError, IOError):
         return None
     if isinstance(data, dict) and "items" in data:
-        return {"items": data["items"], "fetched_at": data.get("fetched_at")}
+        return {"items": data["items"], "fetched_at": data.get("fetched_at"),
+                "embedded": data.get("embedded", True)}
     if isinstance(data, list):
-        return {"items": data, "fetched_at": None}
+        return {"items": data, "fetched_at": None, "embedded": True}
     return None
 
 
@@ -656,7 +722,7 @@ def fetch_json(url, headers, max_retries=4, delay=1.0):
                         % url
                     ) from None
         except urllib.error.HTTPError as err:
-            if err.code in (429, 500, 502, 503, 504):
+            if err.code == 429 or err.code >= 500:
                 retry_after = err.headers.get("Retry-After") if err.headers else None
                 try:
                     wait = float(retry_after)
@@ -667,8 +733,8 @@ def fetch_json(url, headers, max_retries=4, delay=1.0):
                 time.sleep(min(wait, 30))
                 continue
             raise
-        except OSError as err:
-            # URLError, TimeoutError, ConnectionError and other socket errors are
+        except (OSError, http.client.HTTPException) as err:
+            # HTTPException is a response cut off part way. URLError, TimeoutError, ConnectionError and other socket errors are
             # transient; retry with exponential backoff. TimeoutError is an OSError
             # but NOT a URLError, so it must be caught here (a read timeout on a slow
             # embed-heavy response would otherwise escape and crash the whole run).
@@ -678,20 +744,40 @@ def fetch_json(url, headers, max_retries=4, delay=1.0):
 
 
 def fetch_all(api_base, rest_base, headers, per_page=50, delay=1.0,
-              include_drafts=False, log=lambda m: None):
+              include_drafts=False, log=lambda m: None, embed=None):
+    """Fetch every item of one type.
+
+    embed is {"on": bool}, shared across a run. _embed adds author, terms and
+    featured image, and can overload a big or slow site. The first time a page
+    fails with it and loads without it, embed["on"] goes False for good.
+    """
+    embed = {"on": True} if embed is None else embed
+    extras, extras_error = embed["on"], None
     items = []
     seen_ids = set()
     page = 1
     status = "any" if include_drafts else "publish"
     while True:
-        params = {"per_page": per_page, "page": page, "_embed": "1", "status": status}
+        params = {"per_page": per_page, "page": page, "status": status}
+        if extras:
+            params["_embed"] = "1"
         url = "%s/%s?%s" % (api_base, rest_base, urllib.parse.urlencode(params))
         try:
             data, resp_headers = fetch_json(url, headers, delay=delay)
-        except urllib.error.HTTPError as err:
-            if err.code == 400:  # page beyond total
+        except (OSError, http.client.HTTPException, ValueError) as err:
+            code = getattr(err, "code", None)
+            if code == 400 and page > 1:  # page beyond total
                 break
-            raise
+            if not extras or (code and code < 500):
+                raise
+            extras, extras_error = False, err  # try this page again without them
+            continue
+        if extras_error:
+            embed["on"] = False
+            log("  WARNING: %s page %d failed with embedded extras (%s) and loaded "
+                "without them; leaving them out for the rest of this run."
+                % (rest_base, page, extras_error))
+            extras_error = None
         if not data:
             break
         # a post published mid-crawl shifts pagination, so later pages can
@@ -795,6 +881,9 @@ def main(argv=None):
     parser.add_argument("--drafts", action="store_true", help="Include drafts (needs auth)")
     parser.add_argument("--no-score", action="store_true", dest="no_score",
                         help="Skip SEO scoring")
+    parser.add_argument("--authors", default=None,
+                        help='JSON file of author names by id, e.g. {"10": "Jane Smith"}, '
+                             "for sites that hide their users")
     args = parser.parse_args(argv)
 
     site = args.site.rstrip("/")
@@ -809,6 +898,12 @@ def main(argv=None):
 
     if args.since and parse_wp_date(args.since) is None:
         print("ERROR: --since must be a date in YYYY-MM-DD form (got %r)." % args.since)
+        return 2
+
+    try:
+        authors = load_authors(args.authors) if args.authors else {}
+    except (OSError, ValueError) as err:
+        print("ERROR: could not read --authors %s (%s)." % (args.authors, err))
         return 2
 
     user = os.environ.get("WP_USER")
@@ -851,10 +946,14 @@ def main(argv=None):
         rest_bases = [t.strip() for t in args.type.split(",") if t.strip()]
 
     users_by_id = fetch_users(api_base, headers, delay=args.delay) if auth_enabled else {}
+    users_by_id.update(authors)
 
     archive = {"site": site, "types": {}}
     records_by_type = {}
     failed_types = []
+    embed = {"on": True}
+    types_without_extras = []
+    unnamed_authors = {}  # author id -> urls
     seen_safe = set()
     for rest_base in rest_bases:
         # rest_base can come from the remote /types endpoint; use a sanitised
@@ -866,6 +965,7 @@ def main(argv=None):
         cached = None if args.fresh else load_checkpoint(checkpoint_dir, "items_%s" % safe_type)
         if cached is not None:
             raw_items = cached["items"]
+            has_extras = cached["embedded"]
             print("  Loaded checkpoint for %s (%d items, fetched %s); use --fresh to refetch."
                   % (rest_base, len(raw_items), cached.get("fetched_at") or "unknown time"))
         else:
@@ -873,20 +973,27 @@ def main(argv=None):
                 raw_items = fetch_all(
                     api_base, rest_base, headers, per_page=args.per_page, delay=args.delay,
                     include_drafts=args.drafts and auth_enabled, log=print,
+                    embed=embed,
                 )
             except Exception as err:
                 print("  ERROR: failed to fetch %s after retries (%s); skipping this type." % (rest_base, err))
                 failed_types.append(rest_base)
                 continue
-            save_checkpoint(checkpoint_dir, "items_%s" % safe_type, raw_items)
+            has_extras = embed["on"]
+            save_checkpoint(checkpoint_dir, "items_%s" % safe_type, raw_items, has_extras)
+        if not has_extras:
+            types_without_extras.append(rest_base)
         records = []
         for item in raw_items:
             try:
-                records.append(
-                    build_record(item, rest_base, users_by_id, args.since, not args.no_score)
-                )
+                record = build_record(item, rest_base, users_by_id, args.since, not args.no_score)
             except Exception as err:
                 print("  WARNING: skipped %s item id=%s (%s)" % (rest_base, item.get("id"), err))
+                continue
+            records.append(record)
+            author_id = str(item.get("author"))
+            if record["author"] == "Author %s" % author_id:
+                unnamed_authors.setdefault(author_id, []).append(record["url"])
         records_by_type[safe_type] = records
         # the archive is the backup surface; keep the raw API items so nothing
         # (custom fields, media ids, taxonomy, original HTML) is lost
@@ -916,6 +1023,21 @@ def main(argv=None):
     print("\nDone. %d items across %d type(s) -> %s"
           % (len(all_records), len(records_by_type), out_dir))
     print("  XLSX: %s" % xlsx_path if xlsx_path else "  (XLSX skipped; openpyxl not installed)")
+    if types_without_extras:
+        print("  WARNING: the site could not serve the embedded extras, so some or all items "
+              "have no categories, tags or featured images: %s" % ", ".join(types_without_extras))
+    if unnamed_authors:
+        print("  WARNING: %d item(s) have no author name, because the site did not give one. "
+              'Name them with --authors <file.json>, for example {"10": "Jane Smith"}.'
+              % sum(len(urls) for urls in unnamed_authors.values()))
+        for author_id, urls in unnamed_authors.items():
+            print("    Author %s: %d item(s), for example %s" % (author_id, len(urls), urls[0]))
+    built = sorted({r["page_builder"] for r in all_records if r["page_builder"]})
+    if built:
+        print("  NOTE: %d item(s) were built with a page builder (%s). Their shortcodes were "
+              "removed. Text kept in a shortcode's settings, such as a button label, is missing, "
+              "so check these items against the live pages (page_builder column in the CSV)."
+              % (sum(1 for r in all_records if r["page_builder"]), ", ".join(built)))
     if failed_types:
         print("  WARNING: %d type(s) failed and were skipped: %s"
               % (len(failed_types), ", ".join(failed_types)))
